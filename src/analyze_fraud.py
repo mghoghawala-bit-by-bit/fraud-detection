@@ -27,29 +27,52 @@ def score_transactions(transactions: pd.DataFrame, accounts: pd.DataFrame) -> pd
     return model_frame
 
 
+RISK_ORDER = ["high", "medium", "low"]
+
+
+def unmatched_chargebacks(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
+    """Chargebacks whose transaction is not in the scored data (their losses are not in the summary)."""
+    return chargebacks[~chargebacks["transaction_id"].isin(scored["transaction_id"])]
+
+
 def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
+    # One loss figure per transaction, so duplicate chargeback records are not double-counted.
+    losses = chargebacks.groupby("transaction_id", as_index=False)["loss_amount_usd"].sum()
+
+    known_fraud = scored.merge(losses, on="transaction_id", how="left")
+    known_fraud["is_chargeback"] = known_fraud["loss_amount_usd"].notna().astype(int)
+    known_fraud["loss_amount_usd"] = known_fraud["loss_amount_usd"].fillna(0)
+
     summary = (
-        scored.groupby("risk_label", as_index=False)
+        known_fraud.groupby("risk_label")
         .agg(
             transactions=("transaction_id", "count"),
             total_amount_usd=("amount_usd", "sum"),
             avg_amount_usd=("amount_usd", "mean"),
+            chargebacks=("is_chargeback", "sum"),
+            fraud_loss_usd=("loss_amount_usd", "sum"),
         )
-        .sort_values("risk_label")
+        # Always show every risk level, in severity order, even when a level is empty.
+        .reindex(RISK_ORDER)
+        .rename_axis("risk_label")
+        .reset_index()
     )
+    count_cols = ["transactions", "total_amount_usd", "chargebacks", "fraud_loss_usd"]
+    summary[count_cols] = summary[count_cols].fillna(0)
+    summary["avg_amount_usd"] = summary["avg_amount_usd"].fillna(0)
 
-    known_fraud = scored.merge(chargebacks[["transaction_id"]], on="transaction_id", how="left", indicator=True)
-    known_fraud["is_chargeback"] = (known_fraud["_merge"] == "both").astype(int)
+    # Share of payments in each level that turned out to be fraud (0 for an empty level).
+    summary["chargeback_rate"] = (
+        summary["chargebacks"] / summary["transactions"].where(summary["transactions"] > 0)
+    ).fillna(0)
 
-    fraud_by_label = (
-        known_fraud.groupby("risk_label", as_index=False)
-        .agg(
-            chargebacks=("is_chargeback", "sum")
-        )
-    )
+    # Share of all known fraud that landed in each level: how much fraud the scoring catches.
+    total_cases = summary["chargebacks"].sum()
+    total_loss = summary["fraud_loss_usd"].sum()
+    summary["share_of_fraud_cases"] = summary["chargebacks"] / total_cases if total_cases else 0.0
+    summary["share_of_fraud_loss"] = summary["fraud_loss_usd"] / total_loss if total_loss else 0.0
 
-    summary = summary.merge(fraud_by_label, on="risk_label", how="left")
-    summary["chargeback_rate"] = summary["chargebacks"] / summary["transactions"]
+    summary[["transactions", "chargebacks"]] = summary[["transactions", "chargebacks"]].astype(int)
     return summary
 
 
@@ -79,6 +102,14 @@ def main() -> None:
 
     print("\nRisk summary\n")
     print(summarize_results(scored, chargebacks).to_string(index=False))
+
+    unmatched = unmatched_chargebacks(scored, chargebacks)
+    if not unmatched.empty:
+        print(
+            f"\nWarning: {len(unmatched)} chargeback(s) worth "
+            f"${unmatched['loss_amount_usd'].sum():,.2f} do not match any scored transaction "
+            "and are not included in the summary."
+        )
 
 
 if __name__ == "__main__":
