@@ -36,6 +36,13 @@ def unmatched_chargebacks(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd
 
 
 def summarize_results(scored: pd.DataFrame, chargebacks: pd.DataFrame) -> pd.DataFrame:
+    # Every payment must have a known label, or it (and any fraud loss on it) would vanish from the summary.
+    unknown = scored.loc[~scored["risk_label"].isin(RISK_ORDER), "transaction_id"]
+    if not unknown.empty:
+        raise ValueError(
+            f"{len(unknown)} transaction(s) have a missing or unknown risk_label: {unknown.tolist()[:10]}"
+        )
+
     # One loss figure per transaction, so duplicate chargeback records are not double-counted.
     losses = chargebacks.groupby("transaction_id", as_index=False)["loss_amount_usd"].sum()
 
